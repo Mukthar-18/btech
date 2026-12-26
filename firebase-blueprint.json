@@ -1,0 +1,275 @@
+{
+  "entities": {
+    "VaultProfile": {
+      "title": "VaultProfile",
+      "description": "Authenticated admin profile record isolated by owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "minLength": 3,
+          "maxLength": 254
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "role": {
+          "type": "string",
+          "enum": ["master_admin", "media_admin"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "createdAt", "updatedAt"]
+    },
+    "ArchiveCollection": {
+      "title": "ArchiveCollection",
+      "description": "Curated college memory collection backed up to Firestore.",
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 96,
+          "pattern": "^[a-z0-9\\-]+$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400
+        },
+        "coverUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "sortOrder": {
+          "type": "number"
+        },
+        "createdBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["name", "slug", "description", "sortOrder", "createdBy", "createdAt", "updatedAt"]
+    },
+    "ArchiveMedia": {
+      "title": "ArchiveMedia",
+      "description": "Cloud-synced media catalog record belonging to a CampusVault collection.",
+      "type": "object",
+      "properties": {
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "description": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 1000
+        },
+        "mediaType": {
+          "type": "string",
+          "enum": ["photo", "video", "document", "youtube", "external_image", "external_video"]
+        },
+        "externalUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "downloadUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2048
+        },
+        "storageObjectPath": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 512
+        },
+        "fileName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 255
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 160
+        },
+        "fileSizeBytes": {
+          "type": "number"
+        },
+        "uploadedByName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 100
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": ["cloud_storage", "firestore_chunks", "external"]
+        },
+        "chunkCount": {
+          "type": "number"
+        },
+        "chunksReady": {
+          "type": "boolean"
+        },
+        "collectionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "uploadedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "eventDate": {
+          "type": "string",
+          "minLength": 4,
+          "maxLength": 32
+        },
+        "isFeatured": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["title", "description", "mediaType", "collectionId", "uploadedBy", "eventDate", "isFeatured", "createdAt", "updatedAt"]
+    },
+    "ArchiveAuditLog": {
+      "title": "ArchiveAuditLog",
+      "description": "Immutable audit record of administrative operations.",
+      "type": "object",
+      "properties": {
+        "actorUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "actorLabel": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "action": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "details": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["actorUid", "actorLabel", "action", "details", "createdAt"]
+    },
+    "ArchiveFileChunk": {
+      "title": "ArchiveFileChunk",
+      "description": "Immutable base64-encoded file chunk stored in free-tier Cloud Firestore for Spark-plan permanent storage.",
+      "type": "object",
+      "properties": {
+        "mediaId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "index": {
+          "type": "number"
+        },
+        "totalChunks": {
+          "type": "number"
+        },
+        "mimeType": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "data": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 920000
+        },
+        "uploadedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["mediaId", "index", "totalChunks", "mimeType", "data", "uploadedBy", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/vaultProfiles/{uid}": {
+      "schema": { "$ref": "#/entities/VaultProfile" },
+      "description": "Private admin profiles isolated by owner UID and Master Admin."
+    },
+    "/archiveCollections/{collectionId}": {
+      "schema": { "$ref": "#/entities/ArchiveCollection" },
+      "description": "Curated CampusVault memory collections synced to cloud storage."
+    },
+    "/archiveMedia/{mediaId}": {
+      "schema": { "$ref": "#/entities/ArchiveMedia" },
+      "description": "Media catalog records linked to archiveCollections."
+    },
+    "/archiveMedia/{mediaId}/chunks/{chunkId}": {
+      "schema": { "$ref": "#/entities/ArchiveFileChunk" },
+      "description": "Permanent free-tier base64 file chunks linked to a parent archiveMedia document."
+    },
+    "/archiveAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ArchiveAuditLog" },
+      "description": "Append-only immutable audit log entries for privileged actions."
+    }
+  }
+}

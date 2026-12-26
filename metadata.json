@@ -1,0 +1,8 @@
+{
+  "name": "CSM Memory lane",
+  "description": "Our Moments. Our Memories. Forever. A private, secure college digital memories archive for photographs, videos, events, and curated collections.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
