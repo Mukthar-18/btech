@@ -7,6 +7,7 @@ import cookieParser from 'cookie-parser';
 import multer from 'multer';
 import { z } from 'zod';
 import {
+  isServerlessRuntime,
   PRIVATE_STORAGE_DIR,
   SEED_STORAGE_DIR,
   UPLOADS_STORAGE_DIR,
@@ -16,9 +17,9 @@ import {
   type ProfileRecord,
 } from './src/server/db.ts';
 import {
+  createSignedSessionToken,
   evaluatePasswordStrength,
   extractYouTubeId,
-  generateSessionToken,
   hashPassword,
   hashSessionToken,
   resolveConfinedPath,
@@ -27,6 +28,7 @@ import {
   validateSafeExternalUrl,
   verifyMediaAccessSignature,
   verifyPassword,
+  verifySignedSessionToken,
 } from './src/server/security.ts';
 
 const PORT = 3000;
@@ -271,29 +273,60 @@ function extractBearerTokens(req: Request): { studentToken?: string; adminToken?
   };
 }
 
-function findActiveSession(rawToken: string | undefined, allowedTypes: Array<'student' | 'media_admin' | 'master_admin'>): AccessSessionRecord | null {
+const revokedSessionIds = new Set<string>();
+
+function findActiveSession(
+  rawToken: string | undefined,
+  allowedTypes: Array<'student' | 'media_admin' | 'master_admin'>
+): AccessSessionRecord | null {
   if (!rawToken) return null;
   vaultDb.pruneExpired();
   const hash = hashSessionToken(rawToken);
   const nowMs = Date.now();
-  const session = vaultDb.data.accessSessions.find(
-    (s) =>
-      s.sessionTokenHash === hash &&
-      allowedTypes.includes(s.sessionType) &&
-      !s.revokedAt &&
-      new Date(s.expiresAt).getTime() > nowMs
-  );
-  if (!session) return null;
+  const existing = vaultDb.data.accessSessions.find((s) => s.sessionTokenHash === hash);
 
-  // Enforce entry password version invalidation on student sessions
+  if (existing) {
+    if (
+      existing.revokedAt ||
+      revokedSessionIds.has(existing.id) ||
+      !allowedTypes.includes(existing.sessionType) ||
+      new Date(existing.expiresAt).getTime() <= nowMs
+    ) {
+      return null;
+    }
+    if (
+      existing.sessionType === 'student' &&
+      existing.entryPasswordVersion !== vaultDb.data.websiteSettings.entryPasswordVersion
+    ) {
+      return null;
+    }
+    return existing;
+  }
+
+  // Fallback for stateless HMAC-signed tokens across serverless instances / cold starts
+  const verified = verifySignedSessionToken(rawToken);
+  if (!verified) return null;
+  if (revokedSessionIds.has(verified.sid)) return null;
+  if (!allowedTypes.includes(verified.typ)) return null;
   if (
-    session.sessionType === 'student' &&
-    session.entryPasswordVersion !== vaultDb.data.websiteSettings.entryPasswordVersion
+    verified.typ === 'student' &&
+    verified.epv !== vaultDb.data.websiteSettings.entryPasswordVersion
   ) {
     return null;
   }
 
-  return session;
+  return {
+    id: verified.sid,
+    sessionTokenHash: hash,
+    sessionType: verified.typ,
+    profileId: verified.pid,
+    entryPasswordVersion: verified.epv,
+    ipAddress: 'stateless',
+    userAgent: 'stateless',
+    expiresAt: new Date(verified.exp).toISOString(),
+    revokedAt: null,
+    createdAt: new Date(nowMs).toISOString(),
+  };
 }
 
 function attachSessions(req: AuthedRequest, _res: Response, next: NextFunction): void {
@@ -306,9 +339,13 @@ function attachSessions(req: AuthedRequest, _res: Response, next: NextFunction):
 
   const adminSess = findActiveSession(adminToken, ['media_admin', 'master_admin']);
   if (adminSess && adminSess.profileId) {
-    const profile = vaultDb.data.profiles.find(
-      (p) => p.id === adminSess.profileId && p.isActive && p.role === adminSess.sessionType
-    );
+    const profile =
+      vaultDb.data.profiles.find(
+        (p) => p.id === adminSess.profileId && p.isActive && p.role === adminSess.sessionType
+      ) ||
+      (isServerlessRuntime
+        ? vaultDb.data.profiles.find((p) => p.isActive && p.role === adminSess.sessionType)
+        : undefined);
     if (profile) {
       req.adminSession = adminSess;
       req.adminProfile = profile;
@@ -623,10 +660,14 @@ function isSseSessionStillValid(client: Pick<SseClient, 'sessionId' | 'sessionTy
   if (client.sessionId === 'public') {
     return !vaultDb.data.websiteSettings.passwordProtectionEnabled;
   }
-  const activeSess = vaultDb.data.accessSessions.find(
-    (s) => s.id === client.sessionId && !s.revokedAt && new Date(s.expiresAt).getTime() > Date.now()
-  );
-  if (!activeSess) return false;
+  if (revokedSessionIds.has(client.sessionId)) return false;
+  const activeSess = vaultDb.data.accessSessions.find((s) => s.id === client.sessionId);
+  if (!activeSess) {
+    return isServerlessRuntime;
+  }
+  if (activeSess.revokedAt || new Date(activeSess.expiresAt).getTime() <= Date.now()) {
+    return false;
+  }
   if (
     activeSess.sessionType === 'student' &&
     activeSess.entryPasswordVersion !== vaultDb.data.websiteSettings.entryPasswordVersion
@@ -957,13 +998,21 @@ export async function createCampusVaultApp(options?: { serverless?: boolean }) {
 
     vaultDb.clearAttempts('entry', ip, 'student-gate');
 
-    const rawToken = generateSessionToken();
+    const sessionId = `sess-${crypto.randomUUID()}`;
     const maxAgeMs = settings.studentSessionHours * 60 * 60 * 1000;
     const now = new Date();
-    const expiresAt = new Date(now.getTime() + maxAgeMs).toISOString();
+    const expiresAtMs = now.getTime() + maxAgeMs;
+    const expiresAt = new Date(expiresAtMs).toISOString();
+    const rawToken = createSignedSessionToken({
+      sid: sessionId,
+      typ: 'student',
+      pid: null,
+      epv: settings.entryPasswordVersion,
+      exp: expiresAtMs,
+    });
 
     vaultDb.data.accessSessions.push({
-      id: `sess-${crypto.randomUUID()}`,
+      id: sessionId,
       sessionTokenHash: hashSessionToken(rawToken),
       sessionType: 'student',
       profileId: null,
@@ -987,8 +1036,12 @@ export async function createCampusVaultApp(options?: { serverless?: boolean }) {
 
   app.post('/api/auth/entry/logout', (req: AuthedRequest, res) => {
     if (req.studentSession) {
-      req.studentSession.revokedAt = new Date().toISOString();
-      vaultDb.save();
+      revokedSessionIds.add(req.studentSession.id);
+      const stored = vaultDb.data.accessSessions.find((s) => s.id === req.studentSession!.id);
+      if (stored) {
+        stored.revokedAt = new Date().toISOString();
+        vaultDb.save();
+      }
     }
     clearSecureSessionCookie(req, res, STUDENT_COOKIE);
     res.json({ ok: true });
@@ -1084,12 +1137,20 @@ export async function createCampusVaultApp(options?: { serverless?: boolean }) {
       matchedProfile.lastLoginAt = now.toISOString();
       matchedProfile.updatedAt = now.toISOString();
 
-      const rawToken = generateSessionToken();
+      const sessionId = `sess-${crypto.randomUUID()}`;
       const maxAgeMs = vaultDb.data.websiteSettings.adminSessionHours * 60 * 60 * 1000;
-      const expiresAt = new Date(now.getTime() + maxAgeMs).toISOString();
+      const expiresAtMs = now.getTime() + maxAgeMs;
+      const expiresAt = new Date(expiresAtMs).toISOString();
+      const rawToken = createSignedSessionToken({
+        sid: sessionId,
+        typ: matchedProfile.role,
+        pid: matchedProfile.id,
+        epv: null,
+        exp: expiresAtMs,
+      });
 
       vaultDb.data.accessSessions.push({
-        id: `sess-${crypto.randomUUID()}`,
+        id: sessionId,
         sessionTokenHash: hashSessionToken(rawToken),
         sessionType: matchedProfile.role,
         profileId: matchedProfile.id,
@@ -1128,8 +1189,12 @@ export async function createCampusVaultApp(options?: { serverless?: boolean }) {
 
   app.post('/api/auth/admin/logout', (req: AuthedRequest, res) => {
     if (req.adminSession) {
-      req.adminSession.revokedAt = new Date().toISOString();
-      vaultDb.save();
+      revokedSessionIds.add(req.adminSession.id);
+      const stored = vaultDb.data.accessSessions.find((s) => s.id === req.adminSession!.id);
+      if (stored) {
+        stored.revokedAt = new Date().toISOString();
+        vaultDb.save();
+      }
     }
     clearSecureSessionCookie(req, res, ADMIN_COOKIE);
     res.json({ ok: true });
@@ -1321,18 +1386,25 @@ export async function createCampusVaultApp(options?: { serverless?: boolean }) {
       }
     } else {
       vaultDb.pruneExpired();
-      const activeSess = vaultDb.data.accessSessions.find(
-        (s) => s.id === sid && !s.revokedAt && new Date(s.expiresAt).getTime() > Date.now()
-      );
-      if (!activeSess) {
+      if (revokedSessionIds.has(sid)) {
         res.status(403).json({ error: 'Session expired or revoked.' });
         return;
       }
-      if (
-        activeSess.sessionType === 'student' &&
-        activeSess.entryPasswordVersion !== vaultDb.data.websiteSettings.entryPasswordVersion
-      ) {
-        res.status(403).json({ error: 'Access invalidated after entry password update.' });
+      const activeSess = vaultDb.data.accessSessions.find((s) => s.id === sid);
+      if (activeSess) {
+        if (activeSess.revokedAt || new Date(activeSess.expiresAt).getTime() <= Date.now()) {
+          res.status(403).json({ error: 'Session expired or revoked.' });
+          return;
+        }
+        if (
+          activeSess.sessionType === 'student' &&
+          activeSess.entryPasswordVersion !== vaultDb.data.websiteSettings.entryPasswordVersion
+        ) {
+          res.status(403).json({ error: 'Access invalidated after entry password update.' });
+          return;
+        }
+      } else if (!isServerlessRuntime) {
+        res.status(403).json({ error: 'Session expired or revoked.' });
         return;
       }
     }
@@ -3185,6 +3257,7 @@ export async function createCampusVaultApp(options?: { serverless?: boolean }) {
       return;
     }
     sess.revokedAt = new Date().toISOString();
+    revokedSessionIds.add(sess.id);
     vaultDb.save();
 
     const master = req.adminProfile!;

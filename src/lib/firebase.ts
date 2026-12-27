@@ -1,6 +1,8 @@
 import { initializeApp } from 'firebase/app';
 import {
   getAuth,
+  browserLocalPersistence,
+  setPersistence,
   GoogleAuthProvider,
   signInWithPopup,
   signOut,
@@ -32,12 +34,13 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import type { CollectionItem, MediaItem, MediaType } from '../types';
 
 export const AUTHORIZED_CLOUD_ADMIN_EMAILS = [
+  'muktharnecn@gmail.com',
   'shaikmukthar125@gmail.com',
   'muktharpersnol@gmail.com',
-  'muktharnecn@gmail.com',
 ] as const;
 
 export const FIREBASE_ADMIN_EMAIL = AUTHORIZED_CLOUD_ADMIN_EMAILS[0];
+const PREFERRED_SYNC_EMAIL_KEY = 'cv_preferred_sync_email';
 export const FIREBASE_PROJECT_ID = firebaseConfig.projectId;
 export const FIREBASE_STORAGE_BUCKET = firebaseConfig.storageBucket;
 export const FIREBASE_STORAGE_CONSOLE_URL = `https://console.firebase.google.com/project/${firebaseConfig.projectId}/storage`;
@@ -52,12 +55,39 @@ export const FIRESTORE_CHUNKS_PREFIX = 'firestore-chunks/';
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
+// Persist the single connected Google admin session permanently across reloads & tabs
+void setPersistence(auth, browserLocalPersistence).catch(() => {});
+
 export const storage = firebaseConfig.storageBucket
   ? getStorage(app, `gs://${firebaseConfig.storageBucket}`)
   : getStorage(app);
+
+export function getPreferredSyncEmail(): string {
+  try {
+    const saved = window.localStorage.getItem(PREFERRED_SYNC_EMAIL_KEY)?.trim().toLowerCase();
+    if (saved && (AUTHORIZED_CLOUD_ADMIN_EMAILS as readonly string[]).includes(saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore storage access issues
+  }
+  return FIREBASE_ADMIN_EMAIL;
+}
+
+export function setPreferredSyncEmail(email: string | null | undefined): void {
+  if (!email) return;
+  const normalized = email.trim().toLowerCase();
+  if (!(AUTHORIZED_CLOUD_ADMIN_EMAILS as readonly string[]).includes(normalized)) return;
+  try {
+    window.localStorage.setItem(PREFERRED_SYNC_EMAIL_KEY, normalized);
+  } catch {
+    // ignore storage access issues
+  }
+}
+
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({
-  prompt: 'select_account',
+  login_hint: FIREBASE_ADMIN_EMAIL,
 });
 
 export type CloudStorageStatus =
@@ -257,9 +287,53 @@ export async function checkCloudStorageStatus(): Promise<CloudStorageStatus> {
   }
 }
 
-export async function signInWithGoogleForSync(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
+export async function waitForAuthReady(): Promise<User | null> {
+  if (typeof auth.authStateReady === 'function') {
+    await auth.authStateReady().catch(() => {});
+    return auth.currentUser;
+  }
+  return new Promise<User | null>((resolve) => {
+    const unsub = onAuthStateChanged(auth, (user) => {
+      unsub();
+      resolve(user);
+    });
+  });
+}
+
+export async function signInWithGoogleForSync(options?: {
+  forceAccountPicker?: boolean;
+}): Promise<User> {
+  await setPersistence(auth, browserLocalPersistence).catch(() => {});
+  const provider = new GoogleAuthProvider();
+  const preferred = getPreferredSyncEmail();
+  provider.setCustomParameters(
+    options?.forceAccountPicker
+      ? { prompt: 'select_account', login_hint: preferred }
+      : { login_hint: preferred }
+  );
+  const result = await signInWithPopup(auth, provider);
+  if (isAuthorizedCloudSyncAdmin(result.user) && result.user.email) {
+    setPreferredSyncEmail(result.user.email);
+  }
   return result.user;
+}
+
+export function mapAuthErrorMessage(error: unknown): string {
+  const code = (error as { code?: string })?.code || '';
+  const msg = error instanceof Error ? error.message : String(error || '');
+  if (code === 'auth/unauthorized-domain') {
+    return `Domain "${window.location.hostname}" is not authorized for Google Sign-In yet. Add it in Firebase Console -> Authentication -> Settings -> Authorized domains.`;
+  }
+  if (code === 'auth/popup-blocked') {
+    return 'Google sign-in popup was blocked by the browser. Allow popups for this site and click again.';
+  }
+  if (code === 'auth/popup-closed-by-user' || code === 'auth/cancelled-popup-request') {
+    return 'Google sign-in window was closed before completing. Click again to connect your account.';
+  }
+  if (code === 'auth/network-request-failed') {
+    return 'Network error while connecting Google. Check your internet connection and retry.';
+  }
+  return msg || 'Google sign-in failed.';
 }
 
 export async function signOutFirebase(): Promise<void> {
@@ -267,7 +341,12 @@ export async function signOutFirebase(): Promise<void> {
 }
 
 export function subscribeFirebaseAuth(cb: (user: User | null) => void): () => void {
-  return onAuthStateChanged(auth, cb);
+  return onAuthStateChanged(auth, (user) => {
+    if (isAuthorizedCloudSyncAdmin(user) && user.email) {
+      setPreferredSyncEmail(user.email);
+    }
+    cb(user);
+  });
 }
 
 function toSafeDocId(raw: string): string {
@@ -771,19 +850,38 @@ export async function uploadFileToFreeFirestoreStorage(
         `Saving chunk ${idx + 1}/${totalChunks} to free Firestore…`
       );
 
-      await withTimeout(
-        setDoc(doc(db, 'archiveMedia', safeMediaId, 'chunks', chunkId), {
-          mediaId: safeMediaId,
-          index: idx,
-          totalChunks,
-          mimeType: finalMime.slice(0, 160),
-          data: b64,
-          uploadedBy: user.uid,
-          createdAt: serverTimestamp(),
-        }),
-        45_000,
-        `Saving chunk ${idx + 1}/${totalChunks} timed out. Check your connection and retry.`
-      );
+      const chunkRef = doc(db, 'archiveMedia', safeMediaId, 'chunks', chunkId);
+      const chunkPayload = {
+        mediaId: safeMediaId,
+        index: idx,
+        totalChunks,
+        mimeType: finalMime.slice(0, 160),
+        data: b64,
+        uploadedBy: user.uid,
+        createdAt: serverTimestamp(),
+      };
+      try {
+        await withTimeout(
+          setDoc(chunkRef, chunkPayload),
+          45_000,
+          `Saving chunk ${idx + 1}/${totalChunks} timed out. Check your connection and retry.`
+        );
+      } catch (firstErr) {
+        if (shouldCancel?.()) throw firstErr;
+        const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : '';
+        if (msg.includes('permission') || msg.includes('denied')) {
+          throw firstErr;
+        }
+        onProgress?.(
+          Math.max(8, Math.min(92, Math.round(((idx + 0.1) / totalChunks) * 90))),
+          `Retrying chunk ${idx + 1}/${totalChunks}…`
+        );
+        await withTimeout(
+          setDoc(chunkRef, chunkPayload),
+          45_000,
+          `Saving chunk ${idx + 1}/${totalChunks} timed out after retry. Check your connection and retry.`
+        );
+      }
       createdChunkIds.push(chunkId);
     }
 

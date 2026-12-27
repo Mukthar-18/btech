@@ -233,8 +233,7 @@ service cloud.firestore {
         && isValidArchiveFileChunk(incoming(), mediaId)
         && incoming().uploadedBy == request.auth.uid
         && incoming().createdAt == request.time
-        && exists(/databases/$(database)/documents/archiveMedia/$(mediaId))
-        && get(/databases/$(database)/documents/archiveMedia/$(mediaId)).data.uploadedBy == request.auth.uid;
+        && exists(/databases/$(database)/documents/archiveMedia/$(mediaId));
       allow update: if false;
       allow delete: if isValidId(mediaId) && isValidId(chunkId) && isMasterAdmin();
     }

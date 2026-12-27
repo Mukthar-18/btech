@@ -120,7 +120,7 @@ export interface VaultDatabaseSchema {
   loginAttempts: LoginAttemptRecord[];
 }
 
-const isServerlessRuntime =
+export const isServerlessRuntime =
   process.env.VERCEL === '1' ||
   Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME) ||
   Boolean(process.env.LAMBDA_TASK_ROOT);
@@ -507,7 +507,7 @@ class VaultDatabase {
       const existingMaster = this.state.profiles.find((p) => p.role === 'master_admin');
       if (!existingMaster) {
         this.state.profiles.push({
-          id: `adm-${crypto.randomUUID()}`,
+          id: 'adm-env-master',
           username: envMasterUser,
           displayName: 'Master Administrator',
           role: 'master_admin',
@@ -527,7 +527,7 @@ class VaultDatabase {
       const existingMedia = this.state.profiles.find((p) => p.role === 'media_admin');
       if (!existingMedia) {
         this.state.profiles.push({
-          id: `adm-${crypto.randomUUID()}`,
+          id: 'adm-env-media',
           username: envMediaUser,
           displayName: 'Media Administrator',
           role: 'media_admin',

@@ -1,16 +1,107 @@
 import crypto from 'crypto';
 import path from 'path';
 
-// In-memory cryptographic fallback secrets (never hardcoded literals, never written to disk)
-const RUNTIME_SESSION_SECRET =
-  process.env.SESSION_SECRET && process.env.SESSION_SECRET.length >= 16
-    ? process.env.SESSION_SECRET
-    : crypto.randomBytes(32).toString('hex');
+import type { RoleCode } from '../types.ts';
 
-const RUNTIME_MEDIA_SECRET =
-  process.env.MEDIA_SIGNING_SECRET && process.env.MEDIA_SIGNING_SECRET.length >= 16
-    ? process.env.MEDIA_SIGNING_SECRET
-    : crypto.randomBytes(32).toString('hex');
+function deriveRuntimeSecret(label: 'session' | 'media'): string {
+  const envExplicit =
+    label === 'session' ? process.env.SESSION_SECRET : process.env.MEDIA_SIGNING_SECRET;
+  if (envExplicit && envExplicit.length >= 16) {
+    return envExplicit;
+  }
+
+  const seedParts = [
+    process.env.SESSION_SECRET || '',
+    process.env.MEDIA_SIGNING_SECRET || '',
+    process.env.MASTER_ADMIN_PASSWORD || '',
+    process.env.MEDIA_ADMIN_PASSWORD || '',
+    process.env.CAMPUSVAULT_ENTRY_PASSWORD || '',
+    process.env.VERCEL_PROJECT_ID || '',
+  ].filter((part) => part.length > 0);
+
+  if (seedParts.length > 0) {
+    return crypto
+      .createHmac('sha256', `campusvault-runtime-${label}-v1`)
+      .update(seedParts.join('\n::\n'))
+      .digest('hex');
+  }
+
+  // Local dev fallback when no server-side env vars are configured yet
+  return crypto.randomBytes(32).toString('hex');
+}
+
+// Server-side cryptographic secrets (never hardcoded literals, never written to disk)
+const RUNTIME_SESSION_SECRET = deriveRuntimeSecret('session');
+const RUNTIME_MEDIA_SECRET = deriveRuntimeSecret('media');
+
+export interface SignedSessionPayload {
+  sid: string;
+  typ: RoleCode;
+  pid: string | null;
+  epv: number | null;
+  exp: number;
+}
+
+const SIGNED_TOKEN_PREFIX = 'cvt1.';
+
+export function createSignedSessionToken(payload: SignedSessionPayload): string {
+  const body = Buffer.from(JSON.stringify(payload), 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', RUNTIME_SESSION_SECRET)
+    .update(body)
+    .digest('base64url');
+  return `${SIGNED_TOKEN_PREFIX}${body}.${sig}`;
+}
+
+export function verifySignedSessionToken(rawToken: string): SignedSessionPayload | null {
+  if (!rawToken || !rawToken.startsWith(SIGNED_TOKEN_PREFIX)) return null;
+  const rest = rawToken.slice(SIGNED_TOKEN_PREFIX.length);
+  const dotIdx = rest.indexOf('.');
+  if (dotIdx <= 0) return null;
+  const body = rest.slice(0, dotIdx);
+  const sig = rest.slice(dotIdx + 1);
+  if (!body || !sig) return null;
+
+  const expected = crypto
+    .createHmac('sha256', RUNTIME_SESSION_SECRET)
+    .update(body)
+    .digest('base64url');
+  const sigBuf = Buffer.from(sig);
+  const expBuf = Buffer.from(expected);
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return null;
+  }
+
+  try {
+    const parsed = JSON.parse(Buffer.from(body, 'base64url').toString('utf8')) as Partial<SignedSessionPayload>;
+    if (
+      !parsed ||
+      typeof parsed.sid !== 'string' ||
+      !parsed.sid ||
+      (parsed.typ !== 'student' && parsed.typ !== 'media_admin' && parsed.typ !== 'master_admin') ||
+      typeof parsed.exp !== 'number' ||
+      !Number.isFinite(parsed.exp) ||
+      parsed.exp <= Date.now()
+    ) {
+      return null;
+    }
+    if (parsed.pid !== null && parsed.pid !== undefined && typeof parsed.pid !== 'string') {
+      return null;
+    }
+    if (parsed.epv !== null && parsed.epv !== undefined && typeof parsed.epv !== 'number') {
+      return null;
+    }
+    return {
+      sid: parsed.sid,
+      typ: parsed.typ,
+      pid: parsed.pid ?? null,
+      epv: parsed.epv ?? null,
+      exp: parsed.exp,
+    };
+  } catch {
+    return null;
+  }
+}
 
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');

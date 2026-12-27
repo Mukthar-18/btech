@@ -41,6 +41,7 @@ import { api } from '../lib/api';
 import {
   AUTHORIZED_CLOUD_ADMIN_EMAILS,
   FIREBASE_STORAGE_BUCKET,
+  auth,
   autoSyncCollectionDelete,
   autoSyncCollectionsReorder,
   autoSyncCollectionUpsert,
@@ -50,8 +51,10 @@ import {
   computeArchiveSyncSignature,
   deleteFileFromFirebaseStorage,
   downloadFileFromFreeFirestoreChunks,
+  getPreferredSyncEmail,
   isAuthorizedCloudSyncAdmin,
   isFirestoreChunkPath,
+  mapAuthErrorMessage,
   persistUploadedCloudMediaRecord,
   signInWithGoogleForSync,
   signOutFirebase,
@@ -59,6 +62,7 @@ import {
   subscribeFirestoreArchiveData,
   uploadFileToFirebaseStorage,
   uploadFileToFreeFirestoreStorage,
+  waitForAuthReady,
   type CloudArchiveMediaRecord,
   type CloudStorageStatus,
 } from '../lib/firebase';
@@ -328,14 +332,18 @@ export function MediaAdminPortal({
     },
   });
 
-  const handleConnectCloudStorage = async () => {
+  const handleConnectCloudStorage = async (forceAccountPicker = false) => {
     setConnectingCloud(true);
     setUploadErrorMessage(null);
     try {
-      const user = await signInWithGoogleForSync();
+      const existing = await waitForAuthReady();
+      const user =
+        !forceAccountPicker && isAuthorizedCloudSyncAdmin(existing)
+          ? existing
+          : await signInWithGoogleForSync({ forceAccountPicker });
       const signedInEmail = user.email || 'unknown account';
       if (!isAuthorizedCloudSyncAdmin(user)) {
-        const msg = `Signed in as ${signedInEmail}, which is not in the authorized admin list (${AUTHORIZED_CLOUD_ADMIN_EMAILS.join(', ')}). Click "Switch Account" to sign in with your admin Gmail.`;
+        const msg = `Signed in as ${signedInEmail}, which is not in the authorized admin list (${AUTHORIZED_CLOUD_ADMIN_EMAILS.join(', ')}). Click "Switch Account" to sign in with ${getPreferredSyncEmail()}.`;
         setUploadErrorMessage(msg);
         notify(msg, 'error');
       } else {
@@ -350,22 +358,30 @@ export function MediaAdminPortal({
         );
       }
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Google sign-in was cancelled or failed.', 'error');
+      const msg = mapAuthErrorMessage(err);
+      setUploadErrorMessage(msg);
+      notify(msg, 'error');
     } finally {
       setConnectingCloud(false);
     }
   };
 
   const ensureAuthorizedGoogleUser = async (): Promise<FirebaseUser | null> => {
-    if (isAuthorizedCloudSyncAdmin(fbUser)) {
-      return fbUser;
+    const readyUser = (await waitForAuthReady()) || auth.currentUser;
+    if (isAuthorizedCloudSyncAdmin(readyUser)) {
+      if (fbUser?.uid !== readyUser.uid) {
+        setFbUser(readyUser);
+      }
+      return readyUser;
     }
     setConnectingCloud(true);
     try {
-      const user = await signInWithGoogleForSync();
+      const user = await signInWithGoogleForSync({
+        forceAccountPicker: Boolean(readyUser),
+      });
       const signedInEmail = user.email || 'unknown account';
       if (!isAuthorizedCloudSyncAdmin(user)) {
-        const msg = `Signed in as ${signedInEmail}, which is not authorized (${AUTHORIZED_CLOUD_ADMIN_EMAILS.join(', ')}). Please choose your admin Gmail account.`;
+        const msg = `Signed in as ${signedInEmail}, which is not authorized (${AUTHORIZED_CLOUD_ADMIN_EMAILS.join(', ')}). Please sign in with ${getPreferredSyncEmail()}.`;
         setUploadErrorMessage(msg);
         notify(msg, 'error');
         return null;
@@ -374,12 +390,7 @@ export function MediaAdminPortal({
       setUploadErrorMessage(null);
       return user;
     } catch (err) {
-      const msg =
-        err instanceof Error && err.message.toLowerCase().includes('popup')
-          ? 'Google sign-in popup was closed or blocked. Click "Connect Google" above to sign in with your admin Gmail, then upload.'
-          : err instanceof Error
-          ? err.message
-          : 'Google sign-in cancelled. Click "Connect Google" above to save files permanently to Free Cloud (Firestore).';
+      const msg = mapAuthErrorMessage(err);
       setUploadErrorMessage(msg);
       notify(msg, 'error');
       return null;
@@ -527,7 +538,47 @@ export function MediaAdminPortal({
               fd.append('isFeatured', String(uploadFeatured));
               await api.registerFirestoreMedia(fd);
             } catch {
-              syncWarningCount += 1;
+              // Fallback for serverless body limits (e.g. Vercel 4.5 MB): register metadata immediately
+              // while the binary remains permanently stored in Free Cloud Firestore chunks.
+              try {
+                const nowIso = new Date().toISOString();
+                await api.hydrateFromCloud({
+                  collections: [
+                    {
+                      id: targetCollection.id,
+                      name: targetCollection.name,
+                      slug: targetCollection.slug,
+                      description: targetCollection.description,
+                      sortOrder: targetCollection.sortOrder,
+                      createdAt: targetCollection.createdAt,
+                      updatedAt: targetCollection.updatedAt,
+                    },
+                  ],
+                  media: [
+                    {
+                      id: mediaId,
+                      title: computedTitle,
+                      description: trimmedDesc,
+                      mediaType: freeRes.mediaType,
+                      storageObjectPath: freeRes.storageObjectPath,
+                      storageMode: 'firestore_chunks',
+                      chunkCount: freeRes.chunkCount,
+                      chunksReady: true,
+                      fileName: freeRes.fileName,
+                      mimeType: freeRes.mimeType,
+                      fileSizeBytes: freeRes.fileSizeBytes,
+                      uploadedByName: profile.displayName || activeFbUser.email || 'Admin',
+                      collectionId: targetCollection.id,
+                      eventDate: uploadEventDate,
+                      isFeatured: uploadFeatured,
+                      createdAt: nowIso,
+                      updatedAt: nowIso,
+                    },
+                  ],
+                });
+              } catch {
+                syncWarningCount += 1;
+              }
             }
           } else {
             const cloudRes = await uploadFileToFirebaseStorage(file, uploadCollectionId, mediaId, {
@@ -722,18 +773,63 @@ export function MediaAdminPortal({
             }
           );
 
-          const fd = new FormData();
-          fd.append('file', freeRes.optimizedFile);
-          fd.append('id', editingMedia.id);
-          fd.append('storageObjectPath', freeRes.storageObjectPath);
-          fd.append('fileName', freeRes.fileName);
-          fd.append('title', editTitle.trim());
-          fd.append('description', editDescription.trim());
-          fd.append('collectionId', editCollectionId);
-          fd.append('eventDate', editEventDate);
-          fd.append('isFeatured', String(editFeatured));
-          const replaced = await api.registerFirestoreMedia(fd);
-          updatedItem = replaced.item;
+          try {
+            const fd = new FormData();
+            fd.append('file', freeRes.optimizedFile);
+            fd.append('id', editingMedia.id);
+            fd.append('storageObjectPath', freeRes.storageObjectPath);
+            fd.append('fileName', freeRes.fileName);
+            fd.append('title', editTitle.trim());
+            fd.append('description', editDescription.trim());
+            fd.append('collectionId', editCollectionId);
+            fd.append('eventDate', editEventDate);
+            fd.append('isFeatured', String(editFeatured));
+            const replaced = await api.registerFirestoreMedia(fd);
+            updatedItem = replaced.item;
+          } catch {
+            // Fallback for serverless payload limits: update metadata while binary stays safely in Firestore chunks
+            updatedItem = await api.updateMedia(editingMedia.id, {
+              title: editTitle.trim(),
+              description: editDescription.trim(),
+              collectionId: editCollectionId,
+              eventDate: editEventDate,
+              isFeatured: editFeatured,
+            });
+            await api.hydrateFromCloud({
+              collections: [
+                {
+                  id: targetCollection.id,
+                  name: targetCollection.name,
+                  slug: targetCollection.slug,
+                  description: targetCollection.description,
+                  sortOrder: targetCollection.sortOrder,
+                  createdAt: targetCollection.createdAt,
+                  updatedAt: targetCollection.updatedAt,
+                },
+              ],
+              media: [
+                {
+                  id: editingMedia.id,
+                  title: editTitle.trim(),
+                  description: editDescription.trim(),
+                  mediaType: freeRes.mediaType,
+                  storageObjectPath: freeRes.storageObjectPath,
+                  storageMode: 'firestore_chunks',
+                  chunkCount: freeRes.chunkCount,
+                  chunksReady: true,
+                  fileName: freeRes.fileName,
+                  mimeType: freeRes.mimeType,
+                  fileSizeBytes: freeRes.fileSizeBytes,
+                  uploadedByName:
+                    editingMedia.uploadedByName || profile.displayName || activeFbUser.email || 'Admin',
+                  collectionId: editCollectionId,
+                  eventDate: editEventDate,
+                  isFeatured: editFeatured,
+                  updatedAt: new Date().toISOString(),
+                },
+              ],
+            });
+          }
         } else {
           const uploaded = await uploadFileToFirebaseStorage(
             replaceFile,
@@ -1474,11 +1570,11 @@ export function MediaAdminPortal({
                             </p>
                           ) : fbUser ? (
                             <p className="font-medium text-[#F59B96]">
-                              Signed in as <span className="font-mono">{(fbUser as FirebaseUser).email || 'unknown account'}</span> (not an admin account). Switch to an authorized Gmail to upload.
+                              Signed in as <span className="font-mono">{(fbUser as FirebaseUser).email || 'unknown account'}</span> (not an admin account). Switch to <span className="font-mono">{getPreferredSyncEmail()}</span> to upload.
                             </p>
                           ) : (
                             <p className="font-medium text-[#F1D39C]">
-                              Free Cloud Mode ready (Firestore · no billing). Click Connect Google or just hit Upload Media.
+                              Free Cloud Mode ready ({getPreferredSyncEmail()} · auto-connects on Upload Media).
                             </p>
                           )}
                         </div>
@@ -1497,7 +1593,7 @@ export function MediaAdminPortal({
                             <button
                               type="button"
                               disabled={connectingCloud}
-                              onClick={handleConnectCloudStorage}
+                              onClick={() => void handleConnectCloudStorage(Boolean(fbUser))}
                               className="glass-gold-active rounded-lg px-2.5 py-1 text-[11px] font-semibold text-[#F1D39C] disabled:opacity-50"
                             >
                               {connectingCloud

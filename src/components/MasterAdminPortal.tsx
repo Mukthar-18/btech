@@ -27,18 +27,22 @@ import {
 } from 'lucide-react';
 import { api } from '../lib/api';
 import {
-  FIREBASE_ADMIN_EMAIL,
+  AUTHORIZED_CLOUD_ADMIN_EMAILS,
+  auth,
   checkCloudStorageStatus,
   computeArchiveSyncSignature,
   downloadFileFromFreeFirestoreChunks,
   fetchCloudArchiveSnapshot,
   getFirestoreSyncCounts,
+  getPreferredSyncEmail,
   isAuthorizedCloudSyncAdmin,
+  mapAuthErrorMessage,
   signInWithGoogleForSync,
   signOutFirebase,
   subscribeFirebaseAuth,
   subscribeFirestoreArchiveData,
   syncArchiveToFirestore,
+  waitForAuthReady,
   type CloudArchiveMediaRecord,
   type CloudStorageStatus,
 } from '../lib/firebase';
@@ -471,8 +475,18 @@ export function MasterAdminPortal({
   const handleCloudSync = async () => {
     setSyncingCloud(true);
     try {
-      if (!fbUser) {
-        await signInWithGoogleForSync();
+      const readyUser = (await waitForAuthReady()) || auth.currentUser;
+      if (!isAuthorizedCloudSyncAdmin(readyUser)) {
+        const user = await signInWithGoogleForSync({
+          forceAccountPicker: Boolean(readyUser),
+        });
+        const signedInEmail = user.email || 'unknown account';
+        if (!isAuthorizedCloudSyncAdmin(user)) {
+          throw new Error(
+            `Signed in as ${signedInEmail}, which is not authorized (${AUTHORIZED_CLOUD_ADMIN_EMAILS.join(', ')}). Please connect ${getPreferredSyncEmail()}.`
+          );
+        }
+        setFbUser(user);
       }
       const nextBucketStatus = await checkCloudStorageStatus();
       setStorageStatus(nextBucketStatus);
@@ -512,7 +526,7 @@ export function MasterAdminPortal({
         'success'
       );
     } catch (err) {
-      notify(err instanceof Error ? err.message : 'Cloud sync requires your verified Master Google account.', 'error');
+      notify(mapAuthErrorMessage(err), 'error');
     } finally {
       setSyncingCloud(false);
     }
@@ -906,7 +920,7 @@ export function MasterAdminPortal({
                       <span>Firebase Cloud Storage &amp; Firestore Sync</span>
                     </div>
                     <p className="mt-2 text-xs leading-relaxed text-[#E5E0D6]">
-                      Connect <span className="text-[#F4F0E8]">{FIREBASE_ADMIN_EMAIL}</span> so every upload, PDF, document, edit, and deletion persists permanently in Firebase and syncs across all devices.
+                      Auto-syncs with <span className="text-[#F4F0E8]">{getPreferredSyncEmail()}</span> so every upload, PDF, document, edit, and deletion persists permanently in Firebase and syncs across all devices.
                     </p>
                     <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium">
                       <p>
